@@ -8,6 +8,7 @@ const messageLogSchema = new mongoose.Schema(
     role: { type: String, enum: ['user', 'model'], required: true },
     text: { type: String, required: true },
     imageUrl: { type: String, default: '' },
+    audioUrl: { type: String, default: '' },
     sources: [
       {
         title: { type: String, default: '' },

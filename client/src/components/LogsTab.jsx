@@ -56,6 +56,26 @@ export default function LogsTab({
             <div className="chat-box">
               {chatMessages.map((m) => (
                 <div key={m._id} className={`msg ${m.role === 'user' ? 'msg-user' : 'msg-model'}`}>
+                  {m.imageUrl && (
+                    <img
+                      src={m.imageUrl}
+                      alt="zalo-upload"
+                      style={{
+                        maxWidth: 220,
+                        maxHeight: 180,
+                        borderRadius: 6,
+                        display: 'block',
+                        marginBottom: 6
+                      }}
+                    />
+                  )}
+                  {m.audioUrl && (
+                    <audio
+                      controls
+                      src={m.audioUrl}
+                      style={{ display: 'block', maxWidth: 250, marginBottom: 6 }}
+                    />
+                  )}
                   <div>{m.text}</div>
                   {Array.isArray(m.sources) && m.sources.length > 0 && (
                     <div

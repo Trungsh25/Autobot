@@ -39,10 +39,10 @@ export const api = {
   getChatMessages: (chatId) => request(`/chats/${encodeURIComponent(chatId)}`),
   clearChatMessages: (chatId) =>
     request(`/chats/${encodeURIComponent(chatId)}`, { method: 'DELETE' }),
-  testChat: (chatId, text, imageBase64, imageMimeType) =>
+  testChat: (payload) =>
     request('/test-chat', {
       method: 'POST',
-      body: JSON.stringify({ chatId, text, imageBase64, imageMimeType })
+      body: JSON.stringify(payload)
     }),
   getWebhookInfo: () => request('/webhook/info'),
   setWebhook: (url, secretToken) =>

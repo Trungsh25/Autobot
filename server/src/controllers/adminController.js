@@ -85,15 +85,25 @@ export async function clearChatMessages(req, res, next) {
 
 export async function testChat(req, res, next) {
   try {
-    const { chatId = 'web-simulator', text, imageBase64, imageMimeType } = req.body;
+    const {
+      chatId = 'web-simulator',
+      text,
+      imageBase64,
+      imageMimeType,
+      audioBase64,
+      audioMimeType
+    } = req.body;
     const cleanText = text ? String(text).trim() : '';
 
-    if (!cleanText && !imageBase64) {
-      return res.status(400).json({ ok: false, error: 'text or image is required' });
+    if (!cleanText && !imageBase64 && !audioBase64) {
+      return res.status(400).json({ ok: false, error: 'text, image, or audio is required' });
     }
 
     const image = imageBase64
       ? { base64: String(imageBase64), mimeType: imageMimeType || 'image/jpeg' }
+      : null;
+    const audio = audioBase64
+      ? { base64: String(audioBase64), mimeType: audioMimeType || 'audio/webm' }
       : null;
 
     const config = await getOrCreateBotConfig();
@@ -101,8 +111,12 @@ export async function testChat(req, res, next) {
       chatId,
       userText: cleanText,
       image,
+      audio,
       config
     });
+
+    const loggedUserText =
+      cleanText || (audio ? '[Đã gửi tin nhắn thoại]' : '[Đã gửi hình ảnh]');
 
     await MessageLog.create([
       {
@@ -110,7 +124,7 @@ export async function testChat(req, res, next) {
         chatType: 'SIMULATOR',
         senderName: 'Admin Tester',
         role: 'user',
-        text: cleanText || '[Đã gửi hình ảnh]'
+        text: loggedUserText
       },
       {
         chatId,

@@ -1,11 +1,13 @@
 import { getOrCreateBotConfig } from '../models/BotConfig.js';
 import { MessageLog } from '../models/MessageLog.js';
 import {
+  fetchAudioAsBase64,
   fetchImageAsBase64,
   formatReplyWithSources,
   generateGeminiReply
 } from '../services/geminiService.js';
 import { sendZaloMessage } from '../services/zaloService.js';
+import { checkChatRateLimit } from '../utils/rateLimiter.js';
 
 function extractIncomingMessage(body) {
   const msg = body?.message || body?.result?.message;
@@ -18,10 +20,15 @@ function extractIncomingMessage(body) {
 
   const text = msg.text ? String(msg.text).trim() : '';
   const imageUrl = msg.photo?.url ? String(msg.photo.url).trim() : '';
+  const audioUrl = msg.voice?.url
+    ? String(msg.voice.url).trim()
+    : msg.audio?.url
+      ? String(msg.audio.url).trim()
+      : '';
   const caption = msg.photo?.caption ? String(msg.photo.caption).trim() : '';
   const combinedText = text || caption;
 
-  if (!combinedText && !imageUrl) {
+  if (!combinedText && !imageUrl && !audioUrl) {
     return null;
   }
 
@@ -31,7 +38,8 @@ function extractIncomingMessage(body) {
     chatType: msg.chat.chat_type || 'PRIVATE',
     senderName: msg.from?.display_name || msg.from?.id || 'Unknown',
     text: combinedText,
-    imageUrl
+    imageUrl,
+    audioUrl
   };
 }
 
@@ -48,9 +56,20 @@ async function processIncomingMessage(incoming) {
       return;
     }
     promptText = promptText.slice(prefix.length).trim();
-    if (!promptText && !incoming.imageUrl) {
+    if (!promptText && !incoming.imageUrl && !incoming.audioUrl) {
       return;
     }
+  }
+
+  const rateLimit = checkChatRateLimit(incoming.chatId);
+  if (rateLimit.limited) {
+    if (rateLimit.shouldWarn) {
+      await sendZaloMessage(
+        incoming.chatId,
+        'Bạn đang gửi tin nhắn quá nhanh. Vui lòng đợi khoảng 1 phút rồi thử lại.'
+      );
+    }
+    return;
   }
 
   if (incoming.messageId) {
@@ -60,19 +79,22 @@ async function processIncomingMessage(incoming) {
     }
   }
 
-  let image = null;
-  if (incoming.imageUrl) {
-    image = await fetchImageAsBase64(incoming.imageUrl);
-  }
+  const [image, audio] = await Promise.all([
+    incoming.imageUrl ? fetchImageAsBase64(incoming.imageUrl) : null,
+    incoming.audioUrl ? fetchAudioAsBase64(incoming.audioUrl) : null
+  ]);
 
   const { text: replyText, sources } = await generateGeminiReply({
     chatId: incoming.chatId,
     userText: promptText,
     image,
+    audio,
     config
   });
 
-  const loggedUserText = promptText || '[Đã gửi hình ảnh]';
+  const loggedUserText =
+    promptText || (incoming.audioUrl ? '[Đã gửi tin nhắn thoại]' : '[Đã gửi hình ảnh]');
+
   try {
     await MessageLog.create({
       chatId: incoming.chatId,
@@ -81,6 +103,7 @@ async function processIncomingMessage(incoming) {
       role: 'user',
       text: loggedUserText,
       imageUrl: incoming.imageUrl,
+      audioUrl: incoming.audioUrl,
       zaloMessageId: incoming.messageId
     });
   } catch (err) {

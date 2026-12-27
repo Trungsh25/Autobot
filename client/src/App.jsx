@@ -31,6 +31,7 @@ export default function App() {
 
   const [simInput, setSimInput] = useState('');
   const [simImage, setSimImage] = useState(null);
+  const [simAudio, setSimAudio] = useState(null);
   const [simMessages, setSimMessages] = useState([]);
   const [simLoading, setSimLoading] = useState(false);
 
@@ -110,28 +111,33 @@ export default function App() {
 
   async function handleSendSimulator(e) {
     e.preventDefault();
-    if ((!simInput.trim() && !simImage) || simLoading) return;
+    if ((!simInput.trim() && !simImage && !simAudio) || simLoading) return;
     const text = simInput.trim();
     const currentImage = simImage;
+    const currentAudio = simAudio;
     setSimInput('');
     setSimImage(null);
+    setSimAudio(null);
     setSimMessages((prev) => [
       ...prev,
       {
         role: 'user',
-        text: text || '[Đã gửi hình ảnh]',
-        previewUrl: currentImage?.previewUrl
+        text: text || (currentAudio ? '[Đã gửi tin nhắn thoại]' : '[Đã gửi hình ảnh]'),
+        previewUrl: currentImage?.previewUrl,
+        audioPreviewUrl: currentAudio?.previewUrl
       }
     ]);
     setSimLoading(true);
     setStatus(null);
     try {
-      const res = await api.testChat(
-        'web-simulator',
+      const res = await api.testChat({
+        chatId: 'web-simulator',
         text,
-        currentImage?.base64,
-        currentImage?.mimeType
-      );
+        imageBase64: currentImage?.base64,
+        imageMimeType: currentImage?.mimeType,
+        audioBase64: currentAudio?.base64,
+        audioMimeType: currentAudio?.mimeType
+      });
       setSimMessages((prev) => [
         ...prev,
         { role: 'model', text: res.reply, sources: res.sources || [] }
@@ -275,6 +281,8 @@ export default function App() {
           setInput={setSimInput}
           image={simImage}
           setImage={setSimImage}
+          audio={simAudio}
+          setAudio={setSimAudio}
           loading={simLoading}
           onSend={handleSendSimulator}
           onClear={handleClearSimulator}

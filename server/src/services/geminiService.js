@@ -2,6 +2,8 @@ import { GoogleGenAI } from '@google/genai';
 import { MessageLog } from '../models/MessageLog.js';
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_AUDIO_BYTES = 15 * 1024 * 1024;
+const MEDIA_FETCH_TIMEOUT_MS = 15_000;
 let aiClient = null;
 
 function getAiClient() {
@@ -14,24 +16,43 @@ function getAiClient() {
   return aiClient;
 }
 
-export async function fetchImageAsBase64(url) {
-  const response = await fetch(url);
+export async function fetchMediaAsBase64(
+  url,
+  { expectedPrefix = 'image/', fallbackMime = 'image/jpeg', maxBytes = MAX_IMAGE_BYTES } = {}
+) {
+  const response = await fetch(url, { signal: AbortSignal.timeout(MEDIA_FETCH_TIMEOUT_MS) });
   if (!response.ok) {
-    throw new Error(`Failed to fetch image (${response.status})`);
+    throw new Error(`Failed to fetch media (${response.status})`);
   }
 
-  const contentType = response.headers.get('content-type') || 'image/jpeg';
+  const contentType = response.headers.get('content-type') || fallbackMime;
   const mimeType = contentType.split(';')[0].trim();
   const arrayBuffer = await response.arrayBuffer();
 
-  if (arrayBuffer.byteLength > MAX_IMAGE_BYTES) {
-    throw new Error('Image exceeds 10MB limit');
+  if (arrayBuffer.byteLength > maxBytes) {
+    throw new Error(`Media exceeds ${Math.round(maxBytes / (1024 * 1024))}MB limit`);
   }
 
   return {
-    mimeType: mimeType.startsWith('image/') ? mimeType : 'image/jpeg',
+    mimeType: mimeType.startsWith(expectedPrefix) ? mimeType : fallbackMime,
     base64: Buffer.from(arrayBuffer).toString('base64')
   };
+}
+
+export function fetchImageAsBase64(url) {
+  return fetchMediaAsBase64(url, {
+    expectedPrefix: 'image/',
+    fallbackMime: 'image/jpeg',
+    maxBytes: MAX_IMAGE_BYTES
+  });
+}
+
+export function fetchAudioAsBase64(url) {
+  return fetchMediaAsBase64(url, {
+    expectedPrefix: 'audio/',
+    fallbackMime: 'audio/aac',
+    maxBytes: MAX_AUDIO_BYTES
+  });
 }
 
 function extractGroundingSources(response) {
@@ -64,7 +85,7 @@ export function formatReplyWithSources(text, sources = []) {
   return `${text}\n\nNguồn tham khảo:\n${lines.join('\n')}`;
 }
 
-export async function generateGeminiReply({ chatId, userText, image, config }) {
+export async function generateGeminiReply({ chatId, userText, image, audio, config }) {
   const ai = getAiClient();
   const limit = config.maxHistoryMessages ?? 10;
 
@@ -78,9 +99,13 @@ export async function generateGeminiReply({ chatId, userText, image, config }) {
   }
 
   const userParts = [];
-  const promptText =
-    userText?.trim() ||
-    (image ? 'Hãy phân tích hình ảnh này và tư vấn kỹ thuật cho nông dân.' : '');
+  let promptText = userText?.trim() || '';
+  if (!promptText && image) {
+    promptText = 'Hãy phân tích hình ảnh này và tư vấn kỹ thuật cho nông dân.';
+  } else if (!promptText && audio) {
+    promptText = 'Hãy nghe đoạn ghi âm này và trả lời câu hỏi của nông dân một cách rõ ràng, dễ hiểu.';
+  }
+
   if (promptText) {
     userParts.push({ text: promptText });
   }
@@ -89,6 +114,14 @@ export async function generateGeminiReply({ chatId, userText, image, config }) {
       inlineData: {
         mimeType: image.mimeType || 'image/jpeg',
         data: image.base64
+      }
+    });
+  }
+  if (audio?.base64) {
+    userParts.push({
+      inlineData: {
+        mimeType: audio.mimeType || 'audio/aac',
+        data: audio.base64
       }
     });
   }
