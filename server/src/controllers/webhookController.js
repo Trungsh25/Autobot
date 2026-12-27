@@ -1,40 +1,37 @@
-import { safeCompare } from '../middleware/auth.js';
 import { getOrCreateBotConfig } from '../models/BotConfig.js';
 import { MessageLog } from '../models/MessageLog.js';
-import { generateGeminiReply } from '../services/geminiService.js';
+import {
+  fetchImageAsBase64,
+  formatReplyWithSources,
+  generateGeminiReply
+} from '../services/geminiService.js';
 import { sendZaloMessage } from '../services/zaloService.js';
 
-const chatQueues = new Map();
-
-function enqueueByChatId(chatId, task) {
-  const prev = chatQueues.get(chatId) || Promise.resolve();
-  const next = prev.then(task, task).finally(() => {
-    if (chatQueues.get(chatId) === next) {
-      chatQueues.delete(chatId);
-    }
-  });
-  chatQueues.set(chatId, next);
-  return next;
-}
-
-export function extractIncomingMessage(body) {
+function extractIncomingMessage(body) {
   const msg = body?.message || body?.result?.message;
-  if (!msg || !msg.chat?.id || !msg.text) {
+  if (!msg || !msg.chat?.id) {
     return null;
   }
   if (msg.from?.is_bot) {
     return null;
   }
-  const text = String(msg.text).trim();
-  if (!text) {
+
+  const text = msg.text ? String(msg.text).trim() : '';
+  const imageUrl = msg.photo?.url ? String(msg.photo.url).trim() : '';
+  const caption = msg.photo?.caption ? String(msg.photo.caption).trim() : '';
+  const combinedText = text || caption;
+
+  if (!combinedText && !imageUrl) {
     return null;
   }
+
   return {
     messageId: msg.message_id ? String(msg.message_id) : undefined,
     chatId: String(msg.chat.id),
     chatType: msg.chat.chat_type || 'PRIVATE',
     senderName: msg.from?.display_name || msg.from?.id || 'Unknown',
-    text
+    text: combinedText,
+    imageUrl
   };
 }
 
@@ -51,26 +48,39 @@ async function processIncomingMessage(incoming) {
       return;
     }
     promptText = promptText.slice(prefix.length).trim();
-    if (!promptText) {
+    if (!promptText && !incoming.imageUrl) {
       return;
     }
   }
 
-  if (promptText === '/reset' || promptText === '/clear') {
-    await MessageLog.deleteMany({ chatId: incoming.chatId });
-    await sendZaloMessage(incoming.chatId, 'Đã xoá lịch sử hội thoại.');
-    return;
+  if (incoming.messageId) {
+    const existing = await MessageLog.findOne({ zaloMessageId: incoming.messageId }).lean();
+    if (existing) {
+      return;
+    }
   }
 
-  let userLog;
+  let image = null;
+  if (incoming.imageUrl) {
+    image = await fetchImageAsBase64(incoming.imageUrl);
+  }
+
+  const { text: replyText, sources } = await generateGeminiReply({
+    chatId: incoming.chatId,
+    userText: promptText,
+    image,
+    config
+  });
+
+  const loggedUserText = promptText || '[Đã gửi hình ảnh]';
   try {
-    // Persist first so duplicate webhook deliveries fail on unique zaloMessageId before calling Gemini.
-    userLog = await MessageLog.create({
+    await MessageLog.create({
       chatId: incoming.chatId,
       chatType: incoming.chatType,
       senderName: incoming.senderName,
       role: 'user',
-      text: promptText,
+      text: loggedUserText,
+      imageUrl: incoming.imageUrl,
       zaloMessageId: incoming.messageId
     });
   } catch (err) {
@@ -80,44 +90,26 @@ async function processIncomingMessage(incoming) {
     throw err;
   }
 
-  let reply;
-  try {
-    reply = await generateGeminiReply({
-      chatId: incoming.chatId,
-      userText: promptText,
-      config,
-      excludeMessageId: userLog._id
-    });
-  } catch (err) {
-    console.error('Gemini error for chat', incoming.chatId, err);
-    await sendZaloMessage(
-      incoming.chatId,
-      'Xin lỗi, hệ thống AI đang bận. Vui lòng thử lại sau.'
-    ).catch((sendErr) => console.error('Failed to send error fallback:', sendErr));
-    return;
-  }
-
   await MessageLog.create({
     chatId: incoming.chatId,
     chatType: incoming.chatType,
     senderName: 'Gemini Bot',
     role: 'model',
-    text: reply.text,
-    tokenUsage: reply.tokenUsage
+    text: replyText,
+    sources
   });
 
-  await sendZaloMessage(incoming.chatId, reply.text);
+  const zaloText = formatReplyWithSources(replyText, sources);
+  await sendZaloMessage(incoming.chatId, zaloText);
 }
 
 export function handleZaloWebhook(req, res) {
   const expectedSecret = process.env.ZALO_WEBHOOK_SECRET;
   if (expectedSecret) {
-    const receivedSecret = req.get('X-Bot-Api-Secret-Token') || '';
-    if (!safeCompare(receivedSecret, expectedSecret)) {
+    const receivedSecret = req.get('X-Bot-Api-Secret-Token');
+    if (receivedSecret !== expectedSecret) {
       return res.status(401).json({ ok: false, error: 'Invalid secret token' });
     }
-  } else if (process.env.NODE_ENV === 'production') {
-    return res.status(500).json({ ok: false, error: 'ZALO_WEBHOOK_SECRET is not configured' });
   }
 
   const incoming = extractIncomingMessage(req.body);
@@ -128,7 +120,7 @@ export function handleZaloWebhook(req, res) {
     return;
   }
 
-  enqueueByChatId(incoming.chatId, () => processIncomingMessage(incoming)).catch((err) => {
+  processIncomingMessage(incoming).catch((err) => {
     console.error('Error processing Zalo webhook:', err);
   });
 }

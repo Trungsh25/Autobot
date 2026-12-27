@@ -7,6 +7,13 @@ const messageLogSchema = new mongoose.Schema(
     senderName: { type: String, default: '' },
     role: { type: String, enum: ['user', 'model'], required: true },
     text: { type: String, required: true },
+    imageUrl: { type: String, default: '' },
+    sources: [
+      {
+        title: { type: String, default: '' },
+        uri: { type: String, required: true }
+      }
+    ],
     // Unique sparse index prevents duplicate webhook deliveries from triggering double replies.
     zaloMessageId: { type: String, unique: true, sparse: true },
     tokenUsage: {

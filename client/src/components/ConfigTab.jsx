@@ -1,7 +1,7 @@
 export default function ConfigTab({ config, setConfig, saving, onSave }) {
   return (
     <form className="card" onSubmit={onSave}>
-      <div className="field">
+      <div className="field" style={{ display: 'flex', flexDirection: 'row', gap: 20, flexWrap: 'wrap' }}>
         <label>
           <input
             type="checkbox"
@@ -9,6 +9,14 @@ export default function ConfigTab({ config, setConfig, saving, onSave }) {
             onChange={(e) => setConfig({ ...config, isEnabled: e.target.checked })}
           />{' '}
           Kích hoạt trả lời tự động
+        </label>
+        <label>
+          <input
+            type="checkbox"
+            checked={config.enableSearchGrounding !== false}
+            onChange={(e) => setConfig({ ...config, enableSearchGrounding: e.target.checked })}
+          />{' '}
+          Bật Google Search Grounding (trích dẫn nguồn)
         </label>
       </div>
 

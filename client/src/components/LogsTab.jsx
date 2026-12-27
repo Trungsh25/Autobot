@@ -56,7 +56,28 @@ export default function LogsTab({
             <div className="chat-box">
               {chatMessages.map((m) => (
                 <div key={m._id} className={`msg ${m.role === 'user' ? 'msg-user' : 'msg-model'}`}>
-                  {m.text}
+                  <div>{m.text}</div>
+                  {Array.isArray(m.sources) && m.sources.length > 0 && (
+                    <div
+                      style={{
+                        marginTop: 8,
+                        paddingTop: 6,
+                        borderTop: '1px solid #e5e7eb',
+                        fontSize: '0.8rem'
+                      }}
+                    >
+                      <strong>Nguồn tham khảo:</strong>
+                      <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                        {m.sources.map((s, sIdx) => (
+                          <li key={sIdx}>
+                            <a href={s.uri} target="_blank" rel="noreferrer">
+                              {s.title || s.uri}
+                            </a>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>

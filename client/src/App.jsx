@@ -20,15 +20,17 @@ export default function App() {
 
   const [config, setConfig] = useState({
     isEnabled: true,
+    enableSearchGrounding: true,
     model: 'gemini-3.5-flash-lite',
     systemInstruction: '',
-    temperature: 0.7,
+    temperature: 0.3,
     maxHistoryMessages: 10,
     groupTriggerPrefix: '/ai'
   });
   const [savingConfig, setSavingConfig] = useState(false);
 
   const [simInput, setSimInput] = useState('');
+  const [simImage, setSimImage] = useState(null);
   const [simMessages, setSimMessages] = useState([]);
   const [simLoading, setSimLoading] = useState(false);
 
@@ -108,15 +110,32 @@ export default function App() {
 
   async function handleSendSimulator(e) {
     e.preventDefault();
-    if (!simInput.trim() || simLoading) return;
+    if ((!simInput.trim() && !simImage) || simLoading) return;
     const text = simInput.trim();
+    const currentImage = simImage;
     setSimInput('');
-    setSimMessages((prev) => [...prev, { role: 'user', text }]);
+    setSimImage(null);
+    setSimMessages((prev) => [
+      ...prev,
+      {
+        role: 'user',
+        text: text || '[Đã gửi hình ảnh]',
+        previewUrl: currentImage?.previewUrl
+      }
+    ]);
     setSimLoading(true);
     setStatus(null);
     try {
-      const res = await api.testChat('web-simulator', text);
-      setSimMessages((prev) => [...prev, { role: 'model', text: res.reply }]);
+      const res = await api.testChat(
+        'web-simulator',
+        text,
+        currentImage?.base64,
+        currentImage?.mimeType
+      );
+      setSimMessages((prev) => [
+        ...prev,
+        { role: 'model', text: res.reply, sources: res.sources || [] }
+      ]);
     } catch (err) {
       handleError(err);
     } finally {
@@ -254,6 +273,8 @@ export default function App() {
           messages={simMessages}
           input={simInput}
           setInput={setSimInput}
+          image={simImage}
+          setImage={setSimImage}
           loading={simLoading}
           onSend={handleSendSimulator}
           onClear={handleClearSimulator}

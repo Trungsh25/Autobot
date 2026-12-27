@@ -19,54 +19,20 @@ export async function getConfig(req, res, next) {
 export async function updateConfig(req, res, next) {
   try {
     const config = await getOrCreateBotConfig();
-    const {
-      isEnabled,
-      model,
-      systemInstruction,
-      temperature,
-      maxHistoryMessages,
-      groupTriggerPrefix
-    } = req.body;
-
-    if (isEnabled !== undefined) {
-      if (typeof isEnabled !== 'boolean') {
-        return res.status(400).json({ ok: false, error: 'isEnabled must be a boolean' });
+    const allowedFields = [
+      'isEnabled',
+      'enableSearchGrounding',
+      'model',
+      'systemInstruction',
+      'temperature',
+      'maxHistoryMessages',
+      'groupTriggerPrefix'
+    ];
+    for (const field of allowedFields) {
+      if (req.body[field] !== undefined) {
+        config[field] = req.body[field];
       }
-      config.isEnabled = isEnabled;
     }
-    if (model !== undefined) {
-      if (typeof model !== 'string' || !model.trim()) {
-        return res.status(400).json({ ok: false, error: 'model must be a non-empty string' });
-      }
-      config.model = model.trim();
-    }
-    if (systemInstruction !== undefined) {
-      if (typeof systemInstruction !== 'string') {
-        return res.status(400).json({ ok: false, error: 'systemInstruction must be a string' });
-      }
-      config.systemInstruction = systemInstruction;
-    }
-    if (temperature !== undefined) {
-      const temp = Number(temperature);
-      if (!Number.isFinite(temp) || temp < 0 || temp > 2) {
-        return res.status(400).json({ ok: false, error: 'temperature must be between 0 and 2' });
-      }
-      config.temperature = temp;
-    }
-    if (maxHistoryMessages !== undefined) {
-      const maxHist = Number(maxHistoryMessages);
-      if (!Number.isInteger(maxHist) || maxHist < 0 || maxHist > 50) {
-        return res.status(400).json({ ok: false, error: 'maxHistoryMessages must be an integer between 0 and 50' });
-      }
-      config.maxHistoryMessages = maxHist;
-    }
-    if (groupTriggerPrefix !== undefined) {
-      if (typeof groupTriggerPrefix !== 'string') {
-        return res.status(400).json({ ok: false, error: 'groupTriggerPrefix must be a string' });
-      }
-      config.groupTriggerPrefix = groupTriggerPrefix;
-    }
-
     await config.save();
     res.json({ ok: true, config });
   } catch (err) {
@@ -119,38 +85,44 @@ export async function clearChatMessages(req, res, next) {
 
 export async function testChat(req, res, next) {
   try {
-    const { chatId = 'web-simulator', text } = req.body;
-    if (!text || !String(text).trim()) {
-      return res.status(400).json({ ok: false, error: 'text is required' });
+    const { chatId = 'web-simulator', text, imageBase64, imageMimeType } = req.body;
+    const cleanText = text ? String(text).trim() : '';
+
+    if (!cleanText && !imageBase64) {
+      return res.status(400).json({ ok: false, error: 'text or image is required' });
     }
 
-    const cleanText = String(text).trim();
-    const config = await getOrCreateBotConfig();
-    const userLog = await MessageLog.create({
-      chatId,
-      chatType: 'SIMULATOR',
-      senderName: 'Admin Tester',
-      role: 'user',
-      text: cleanText
-    });
+    const image = imageBase64
+      ? { base64: String(imageBase64), mimeType: imageMimeType || 'image/jpeg' }
+      : null;
 
-    const reply = await generateGeminiReply({
+    const config = await getOrCreateBotConfig();
+    const { text: reply, sources } = await generateGeminiReply({
       chatId,
       userText: cleanText,
-      config,
-      excludeMessageId: userLog._id
+      image,
+      config
     });
 
-    await MessageLog.create({
-      chatId,
-      chatType: 'SIMULATOR',
-      senderName: 'Gemini Bot',
-      role: 'model',
-      text: reply.text,
-      tokenUsage: reply.tokenUsage
-    });
+    await MessageLog.create([
+      {
+        chatId,
+        chatType: 'SIMULATOR',
+        senderName: 'Admin Tester',
+        role: 'user',
+        text: cleanText || '[Đã gửi hình ảnh]'
+      },
+      {
+        chatId,
+        chatType: 'SIMULATOR',
+        senderName: 'Gemini Bot',
+        role: 'model',
+        text: reply,
+        sources
+      }
+    ]);
 
-    res.json({ ok: true, reply: reply.text, tokenUsage: reply.tokenUsage });
+    res.json({ ok: true, reply, sources });
   } catch (err) {
     next(err);
   }
