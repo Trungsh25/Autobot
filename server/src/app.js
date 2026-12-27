@@ -10,6 +10,7 @@ const clientDistDir = path.resolve(__dirname, '../../../client/dist');
 
 export function createApp() {
   const app = express();
+  app.set('trust proxy', 1);
 
   const allowedOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
     .split(',')
@@ -41,10 +42,13 @@ export function createApp() {
 
   app.use((err, req, res, next) => {
     console.error(err);
-    res.status(err.status || 500).json({
-      ok: false,
-      error: err.message || 'Internal Server Error'
-    });
+    const isValidation = err?.name === 'ValidationError' || err?.name === 'CastError';
+    const status = err.status || (isValidation ? 400 : 500);
+    const message =
+      status === 500 && process.env.NODE_ENV === 'production'
+        ? 'Internal Server Error'
+        : err.message || 'Internal Server Error';
+    res.status(status).json({ ok: false, error: message });
   });
 
   return app;

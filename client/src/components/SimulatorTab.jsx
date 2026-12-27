@@ -94,12 +94,11 @@ export default function SimulatorTab({
         stream.getTracks().forEach((t) => t.stop());
         const mimeType = recorder.mimeType || 'audio/webm';
         const blob = new Blob(chunks, { type: mimeType });
-        const previewUrl = URL.createObjectURL(blob);
         const reader = new FileReader();
         reader.onload = () => {
           const dataUrl = String(reader.result || '');
           setAudio({
-            previewUrl,
+            previewUrl: dataUrl,
             base64: dataUrl.split(',')[1] || '',
             mimeType: mimeType.split(';')[0]
           });

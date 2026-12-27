@@ -1,5 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
 import { MessageLog } from '../models/MessageLog.js';
+import { withRetry } from '../utils/retry.js';
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 15 * 1024 * 1024;
@@ -20,23 +21,31 @@ export async function fetchMediaAsBase64(
   url,
   { expectedPrefix = 'image/', fallbackMime = 'image/jpeg', maxBytes = MAX_IMAGE_BYTES } = {}
 ) {
-  const response = await fetch(url, { signal: AbortSignal.timeout(MEDIA_FETCH_TIMEOUT_MS) });
-  if (!response.ok) {
-    throw new Error(`Failed to fetch media (${response.status})`);
+  if (!url || !String(url).startsWith('https://')) {
+    throw new Error('Media URL must use https://');
   }
 
-  const contentType = response.headers.get('content-type') || fallbackMime;
-  const mimeType = contentType.split(';')[0].trim();
-  const arrayBuffer = await response.arrayBuffer();
+  return withRetry(async () => {
+    const response = await fetch(url, { signal: AbortSignal.timeout(MEDIA_FETCH_TIMEOUT_MS) });
+    if (!response.ok) {
+      const err = new Error(`Failed to fetch media (${response.status})`);
+      err.status = response.status;
+      throw err;
+    }
 
-  if (arrayBuffer.byteLength > maxBytes) {
-    throw new Error(`Media exceeds ${Math.round(maxBytes / (1024 * 1024))}MB limit`);
-  }
+    const contentType = response.headers.get('content-type') || fallbackMime;
+    const mimeType = contentType.split(';')[0].trim();
+    const arrayBuffer = await response.arrayBuffer();
 
-  return {
-    mimeType: mimeType.startsWith(expectedPrefix) ? mimeType : fallbackMime,
-    base64: Buffer.from(arrayBuffer).toString('base64')
-  };
+    if (arrayBuffer.byteLength > maxBytes) {
+      throw new Error(`Media exceeds ${Math.round(maxBytes / (1024 * 1024))}MB limit`);
+    }
+
+    return {
+      mimeType: mimeType.startsWith(expectedPrefix) ? mimeType : fallbackMime,
+      base64: Buffer.from(arrayBuffer).toString('base64')
+    };
+  });
 }
 
 export function fetchImageAsBase64(url) {
@@ -145,11 +154,13 @@ export async function generateGeminiReply({ chatId, userText, image, audio, conf
     genConfig.tools = [{ googleSearch: {} }];
   }
 
-  const response = await ai.models.generateContent({
-    model: config.model || 'gemini-3.5-flash-lite',
-    contents,
-    config: genConfig
-  });
+  const response = await withRetry(() =>
+    ai.models.generateContent({
+      model: config.model || 'gemini-3.5-flash-lite',
+      contents,
+      config: genConfig
+    })
+  );
 
   const text = response.text?.trim() || 'Xin lỗi, tôi chưa thể tạo câu trả lời lúc này.';
   const sources = extractGroundingSources(response);

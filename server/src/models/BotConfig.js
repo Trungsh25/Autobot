@@ -21,9 +21,9 @@ const botConfigSchema = new mongoose.Schema(
 export const BotConfig = mongoose.model('BotConfig', botConfigSchema);
 
 export async function getOrCreateBotConfig() {
-  let config = await BotConfig.findOne({ key: 'default' });
-  if (!config) {
-    config = await BotConfig.create({ key: 'default' });
-  }
-  return config;
+  return BotConfig.findOneAndUpdate(
+    { key: 'default' },
+    { $setOnInsert: { key: 'default' } },
+    { upsert: true, new: true, setDefaultsOnInsert: true }
+  );
 }

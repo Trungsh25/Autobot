@@ -1,3 +1,4 @@
+import { safeCompare } from '../middleware/auth.js';
 import { getOrCreateBotConfig } from '../models/BotConfig.js';
 import { MessageLog } from '../models/MessageLog.js';
 import {
@@ -128,9 +129,12 @@ async function processIncomingMessage(incoming) {
 
 export function handleZaloWebhook(req, res) {
   const expectedSecret = process.env.ZALO_WEBHOOK_SECRET;
+  if (!expectedSecret && process.env.NODE_ENV === 'production') {
+    return res.status(500).json({ ok: false, error: 'ZALO_WEBHOOK_SECRET is not configured' });
+  }
   if (expectedSecret) {
-    const receivedSecret = req.get('X-Bot-Api-Secret-Token');
-    if (receivedSecret !== expectedSecret) {
+    const receivedSecret = req.get('X-Bot-Api-Secret-Token') || '';
+    if (!safeCompare(receivedSecret, expectedSecret)) {
       return res.status(401).json({ ok: false, error: 'Invalid secret token' });
     }
   }
