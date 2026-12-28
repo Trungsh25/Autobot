@@ -1,3 +1,4 @@
+
 import { safeCompare } from '../middleware/auth.js';
 import { getOrCreateBotConfig } from '../models/BotConfig.js';
 import { MessageLog } from '../models/MessageLog.js';
@@ -37,7 +38,10 @@ function extractIncomingMessage(body) {
     messageId: msg.message_id ? String(msg.message_id) : undefined,
     chatId: String(msg.chat.id),
     chatType: msg.chat.chat_type || 'PRIVATE',
-    senderName: msg.from?.display_name || msg.from?.id || 'Unknown',
+    senderId: msg.from?.id ? String(msg.from.id) : undefined,
+    senderName: msg.from?.display_name
+      ? String(msg.from.display_name).trim()
+      : 'Không rõ tên',
     text: combinedText,
     imageUrl,
     audioUrl
@@ -51,6 +55,7 @@ async function processIncomingMessage(incoming) {
   }
 
   let promptText = incoming.text;
+
   if (incoming.chatType === 'GROUP' && config.groupTriggerPrefix) {
     const prefix = config.groupTriggerPrefix.trim();
     if (!promptText.startsWith(prefix)) {
@@ -67,14 +72,17 @@ async function processIncomingMessage(incoming) {
     if (rateLimit.shouldWarn) {
       await sendZaloMessage(
         incoming.chatId,
-        'Bạn đang gửi tin nhắn quá nhanh. Vui lòng đợi khoảng 1 phút rồi thử lại.'
+        'Miu đang nhận quá nhiều tin nhắn. Anh chị đợi em khoảng 1 phút rồi thử lại nha!'
       );
     }
     return;
   }
 
   if (incoming.messageId) {
-    const existing = await MessageLog.findOne({ zaloMessageId: incoming.messageId }).lean();
+    const existing = await MessageLog.findOne({
+      zaloMessageId: incoming.messageId
+    }).lean();
+
     if (existing) {
       return;
     }
@@ -87,6 +95,9 @@ async function processIncomingMessage(incoming) {
 
   const { text: replyText, sources } = await generateGeminiReply({
     chatId: incoming.chatId,
+    chatType: incoming.chatType,
+    senderId: incoming.senderId,
+    senderName: incoming.senderName,
     userText: promptText,
     image,
     audio,
@@ -100,6 +111,7 @@ async function processIncomingMessage(incoming) {
     await MessageLog.create({
       chatId: incoming.chatId,
       chatType: incoming.chatType,
+      senderId: incoming.senderId,
       senderName: incoming.senderName,
       role: 'user',
       text: loggedUserText,
@@ -117,7 +129,7 @@ async function processIncomingMessage(incoming) {
   await MessageLog.create({
     chatId: incoming.chatId,
     chatType: incoming.chatType,
-    senderName: 'Gemini Bot',
+    senderName: 'Miu',
     role: 'model',
     text: replyText,
     sources
@@ -129,18 +141,27 @@ async function processIncomingMessage(incoming) {
 
 export function handleZaloWebhook(req, res) {
   const expectedSecret = process.env.ZALO_WEBHOOK_SECRET;
+
   if (!expectedSecret && process.env.NODE_ENV === 'production') {
-    return res.status(500).json({ ok: false, error: 'ZALO_WEBHOOK_SECRET is not configured' });
+    return res.status(500).json({
+      ok: false,
+      error: 'ZALO_WEBHOOK_SECRET is not configured'
+    });
   }
+
   if (expectedSecret) {
     const receivedSecret = req.get('X-Bot-Api-Secret-Token') || '';
+
     if (!safeCompare(receivedSecret, expectedSecret)) {
-      return res.status(401).json({ ok: false, error: 'Invalid secret token' });
+      return res.status(401).json({
+        ok: false,
+        error: 'Invalid secret token'
+      });
     }
   }
 
   const incoming = extractIncomingMessage(req.body);
-  // Acknowledge immediately so Zalo does not time out and retry while Gemini generates.
+
   res.status(200).json({ ok: true });
 
   if (!incoming) {
