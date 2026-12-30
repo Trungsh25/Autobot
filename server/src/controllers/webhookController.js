@@ -25,7 +25,7 @@ function photoUrl(m) {
     attachment?.payload?.url, attachment?.url);
 }
 
-// V6.1. Accept public image CDNs from webhook photo fields only.
+// V6.2. Accept public image CDNs from webhook photo fields only.
 // Check the actual socket destination on every hop, without a second DNS lookup.
 const blocked = new BlockList();
 for (const subnet of [
@@ -64,7 +64,7 @@ function requestPhoto(url, signal) {
   return new Promise((resolve, reject) => {
     const req = httpsGet(url, {
       signal, agent: false, family: 4, autoSelectFamily: false, lookup: publicLookup,
-      headers: { Accept: 'image/*', 'Accept-Encoding': 'identity' }
+      headers: { 'User-Agent': 'Autobot/6.2 (Zalo image receiver)', Accept: 'image/*, */*;q=0.5', 'Accept-Encoding': 'identity' }
     }, resolve);
     req.on('error', reject);
   });
@@ -74,19 +74,27 @@ async function loadPhoto(address) {
   let url = imageAddress(address);
   const signal = AbortSignal.timeout(15000);
   const limit = 10 * 1024 * 1024;
-  for (let hop = 0; hop <= 3; hop++) {
+  const backoff = [800, 1600, 3200];
+  let attempt = 0, redirects = 0;
+  let budget = limit;
+  while (redirects <= 3) {
     const res = await requestPhoto(url, signal);
     const status = res.statusCode;
-    if (status !== 200) {
+    if (res.headers['x-amzn-waf-action'] === 'challenge' || res.headers['cf-mitigated'] === 'challenge') {
+      res.destroy();
+      throw new Error('challenge');
+    }
+    if (status !== 200 && status !== 202) {
       res.destroy();
       const next = res.headers.location;
       if (next && [301,302,303,307,308].includes(status)) {
+        redirects++;
         url = imageAddress(next, url);
         continue;
       }
       throw new Error('HTTP_' + status);
     }
-    if (Number(res.headers['content-length']) > limit) {
+    if (Number(res.headers['content-length']) > budget) {
       res.destroy();
       throw new Error('size');
     }
@@ -94,9 +102,10 @@ async function loadPhoto(address) {
     let length = 0;
     for await (const chunk of res) {
       length += chunk.length;
-      if (length > limit) throw new Error('size');
+      if (length > budget) throw new Error('size');
       chunks.push(chunk);
     }
+    budget -= length;
     const bytes = Buffer.concat(chunks);
     const signature = bytes.toString('hex', 0, 8);
     let mimeType;
@@ -105,7 +114,29 @@ async function loadPhoto(address) {
     else if (bytes.toString('latin1',0,4) === 'RIFF' &&
              bytes.toString('latin1',8,12) === 'WEBP') mimeType = 'image/webp';
     else if (/^ftyp(heic|heix|mif1|hevc)$/.test(bytes.toString('latin1',4,12))) mimeType = 'image/heic';
-    else throw new Error('format');
+    if (!mimeType) {
+      // No URL, signed parameters, response text, user data or cookies in logs.
+      const kind = String(res.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+      const type = ['text/html','text/plain','application/json','application/octet-stream'].includes(kind)
+        ? kind : kind.startsWith('image/') ? 'image' : 'other';
+      console.info('Miu image: response', status, type, length, 'bytes, attempt', attempt + 1);
+      if (status !== 202) throw new Error('format');
+      if (attempt >= backoff.length) throw new Error('HTTP_202');
+      const retry = res.headers['retry-after'];
+      const wait = /^\d+$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - Date.now();
+      const delay = Math.max(backoff[attempt++], Number.isFinite(wait) ? wait : 0);
+      if (delay > 12000 || signal.aborted) throw new Error('HTTP_202');
+      await new Promise((resolve, reject) => {
+        const abort = () => { clearTimeout(timer); reject(signal.reason); };
+        const timer = setTimeout(() => {
+          signal.removeEventListener('abort', abort);
+          resolve();
+        }, delay);
+        signal.addEventListener('abort', abort, {once:true});
+      });
+      continue;
+    }
+    if (status === 202 || attempt) console.info('Miu image: received', status, mimeType, length, 'bytes');
     return {mimeType, base64: bytes.toString('base64')};
   }
   throw new Error('redirect');
@@ -201,12 +232,14 @@ async function processIncomingMessage(incoming) {
   }
 
   let address = incoming.imageUrl;
+  if (incoming.quotedId && !address) console.info('Miu image: quote lookup');
   if (!address && incoming.quotedId) {
     // Never guess by selecting the latest photo in a group.
     const original = await MessageLog.findOne({
       chatId: incoming.chatId, role: 'user', zaloMessageId: incoming.quotedId
     }).lean();
     address = original?.imageUrl || '';
+    if (!address) console.info('Miu image: quote unavailable');
   }
 
   let image, failure;
@@ -215,11 +248,13 @@ async function processIncomingMessage(incoming) {
       image = await loadPhoto(address);
       console.info('Miu image:', incoming.directPhoto ? 'direct' : 'quoted', image.mimeType);
     } catch (err) {
-      const code = /^(address|dns|restricted|size|format|redirect|HTTP_\d{3})$/.test(err.message)
+      const code = /^(challenge|address|dns|restricted|size|format|redirect|HTTP_\d{3})$/.test(err.message)
         ? err.message : /^(ABORT_ERR|ECONNRESET|ETIMEDOUT|ERR_TLS_CERT_ALTNAME_INVALID|ERR_INVALID_URL)$/.test(err.code)
           ? err.code : 'download';
       console.warn('Miu image:', code);
-      failure = code === 'size' ? 'Ảnh vượt quá 10 MB. Anh chị gửi ảnh nhỏ hơn giúp em nhé.' :
+      failure = code === 'HTTP_202' ? 'Máy chủ ảnh chưa trả về ảnh đọc được. Anh chị thử gửi lại sau một chút nhé.' :
+        code === 'challenge' ? 'Máy chủ ảnh yêu cầu xác minh nên em chưa tải được ảnh này ạ.' :
+        code === 'size' ? 'Ảnh vượt quá 10 MB. Anh chị gửi ảnh nhỏ hơn giúp em nhé.' :
         'Miu không tải được ảnh này. Anh chị gửi lại ảnh trực tiếp dạng JPG hoặc PNG kèm câu hỏi nhé.';
     }
   } else if (incoming.expectsPhoto) {
