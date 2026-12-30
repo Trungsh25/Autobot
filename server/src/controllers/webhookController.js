@@ -1,3 +1,6 @@
+import { get as httpsGet } from 'node:https';
+import { lookup as dnsLookup } from 'node:dns';
+import { BlockList, isIP } from 'node:net';
 
 import { safeCompare } from '../middleware/auth.js';
 import { getOrCreateBotConfig } from '../models/BotConfig.js';
@@ -22,33 +25,74 @@ function photoUrl(m) {
     attachment?.payload?.url, attachment?.url);
 }
 
-// Only download from Zalo hosts, including after redirects. Never log signed URLs.
+// V6.1. Accept public image CDNs from webhook photo fields only.
+// Check the actual socket destination on every hop, without a second DNS lookup.
+const blocked = new BlockList();
+for (const subnet of [
+  '0.0.0.0/8','10.0.0.0/8','100.64.0.0/10','127.0.0.0/8','169.254.0.0/16',
+  '172.16.0.0/12','192.0.0.0/24','192.0.2.0/24','192.88.99.0/24','192.168.0.0/16',
+  '198.18.0.0/15','198.51.100.0/24','203.0.113.0/24','224.0.0.0/4','240.0.0.0/4',
+  '168.63.129.16/32'
+]) {
+  const [ip, bits] = subnet.split('/');
+  blocked.addSubnet(ip, Number(bits));
+}
+
+function publicLookup(host, options, done) {
+  dnsLookup(host, { family: 4, all: true }, (error, entries) => {
+    if (error || !entries?.length) return done(new Error('dns'));
+    if (entries.some(e => isIP(e.address) !== 4 || blocked.check(e.address))) {
+      return done(new Error('restricted'));
+    }
+    if (options.all) return done(null, entries);
+    done(null, entries[0].address, 4);
+  });
+}
+
+function imageAddress(value, base) {
+  const url = new URL(value, base);
+  if (url.protocol === 'http:') url.protocol = 'https:';
+  if (url.protocol !== 'https:' || url.port || url.username || url.password ||
+      isIP(url.hostname) || !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(url.hostname) ||
+      /\.(local|localhost|internal|home|lan)$/i.test(url.hostname)) {
+    throw new Error('address');
+  }
+  return url;
+}
+
+function requestPhoto(url, signal) {
+  return new Promise((resolve, reject) => {
+    const req = httpsGet(url, {
+      signal, agent: false, family: 4, autoSelectFamily: false, lookup: publicLookup,
+      headers: { Accept: 'image/*', 'Accept-Encoding': 'identity' }
+    }, resolve);
+    req.on('error', reject);
+  });
+}
+
 async function loadPhoto(address) {
-  let url = new URL(address);
+  let url = imageAddress(address);
   const signal = AbortSignal.timeout(15000);
   const limit = 10 * 1024 * 1024;
   for (let hop = 0; hop <= 3; hop++) {
-    if (url.protocol !== 'https:' || url.port || url.username || url.password ||
-        !/(^|\.)(zadn\.vn|zalo\.me|zalo\.vn|zaloplatforms\.com|zaloapp\.com|zaloapp\.com\.vn)$/i.test(url.hostname)) {
-      throw new Error('host');
-    }
-    const res = await fetch(url, {signal, redirect:'manual'});
-    if (!res.ok) {
-      await res.body?.cancel();
-      const next = res.headers.get('location');
-      if (next && [301,302,303,307,308].includes(res.status)) {
-        url = new URL(next, url);
+    const res = await requestPhoto(url, signal);
+    const status = res.statusCode;
+    if (status !== 200) {
+      res.destroy();
+      const next = res.headers.location;
+      if (next && [301,302,303,307,308].includes(status)) {
+        url = imageAddress(next, url);
         continue;
       }
-      throw new Error('HTTP_' + res.status);
+      throw new Error('HTTP_' + status);
     }
-    if (Number(res.headers.get('content-length')) > limit) {
-      await res.body?.cancel();
+    if (Number(res.headers['content-length']) > limit) {
+      res.destroy();
       throw new Error('size');
     }
     const chunks = [];
     let length = 0;
-    for await (const chunk of res.body) {
+    for await (const chunk of res) {
       length += chunk.length;
       if (length > limit) throw new Error('size');
       chunks.push(chunk);
@@ -171,7 +215,9 @@ async function processIncomingMessage(incoming) {
       image = await loadPhoto(address);
       console.info('Miu image:', incoming.directPhoto ? 'direct' : 'quoted', image.mimeType);
     } catch (err) {
-      const code = /^(host|size|format|redirect|HTTP_\d{3})$/.test(err.message) ? err.message : 'download';
+      const code = /^(address|dns|restricted|size|format|redirect|HTTP_\d{3})$/.test(err.message)
+        ? err.message : /^(ABORT_ERR|ECONNRESET|ETIMEDOUT|ERR_TLS_CERT_ALTNAME_INVALID|ERR_INVALID_URL)$/.test(err.code)
+          ? err.code : 'download';
       console.warn('Miu image:', code);
       failure = code === 'size' ? 'Ảnh vượt quá 10 MB. Anh chị gửi ảnh nhỏ hơn giúp em nhé.' :
         'Miu không tải được ảnh này. Anh chị gửi lại ảnh trực tiếp dạng JPG hoặc PNG kèm câu hỏi nhé.';
@@ -209,7 +255,7 @@ async function processIncomingMessage(incoming) {
       senderName: incoming.senderName,
       role: 'user',
       text: loggedUserText,
-      imageUrl: incoming.directPhoto && image ? incoming.imageUrl : '',
+      imageUrl: incoming.directPhoto && image ? imageAddress(incoming.imageUrl).href : '',
       audioUrl: incoming.audioUrl,
       zaloMessageId: incoming.messageId
     });
