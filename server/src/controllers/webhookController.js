@@ -17,15 +17,26 @@ function firstString(...values) {
   return values.find(v => typeof v === 'string' && v.trim())?.trim() || '';
 }
 
-function photoUrl(m) {
+function photoSources(m) {
   const photo = Array.isArray(m?.photo) ? m.photo.at(-1) : m?.photo;
   const attachment = Array.isArray(m?.attachments)
     ? m.attachments.find(a => ['image', 'photo'].includes(a?.type)) : null;
-  return firstString(m?.photo_url, photo?.url, photo, m?.image_url, m?.image?.url,
-    attachment?.payload?.url, attachment?.url);
+  const candidates = [
+    ['photo_url',m?.photo_url], ['photo.url',photo?.url], ['photo',photo],
+    ['image_url',m?.image_url], ['image.url',m?.image?.url],
+    ['attachment.payload.url',attachment?.payload?.url],['attachment.url',attachment?.url]
+  ];
+  const seen = new Set(), result = [];
+  for (const [field, value] of candidates) {
+    const address = firstString(value);
+    if (!/^https?:\/\//i.test(address) || seen.has(address)) continue;
+    seen.add(address);
+    result.push({field, address});
+  }
+  return result.slice(0,3);
 }
 
-// V6.2. Accept public image CDNs from webhook photo fields only.
+// V6.3. Accept public image CDNs from webhook photo fields only.
 // Check the actual socket destination on every hop, without a second DNS lookup.
 const blocked = new BlockList();
 for (const subnet of [
@@ -64,14 +75,16 @@ function requestPhoto(url, signal) {
   return new Promise((resolve, reject) => {
     const req = httpsGet(url, {
       signal, agent: false, family: 4, autoSelectFamily: false, lookup: publicLookup,
-      headers: { 'User-Agent': 'Autobot/6.2 (Zalo image receiver)', Accept: 'image/*, */*;q=0.5', 'Accept-Encoding': 'identity' }
+      headers: { 'User-Agent': 'Autobot/6.3 (Zalo image receiver)', Accept: 'image/*, */*;q=0.5', 'Accept-Encoding': 'identity' }
     }, resolve);
     req.on('error', reject);
   });
 }
 
-async function loadPhoto(address) {
-  let url = imageAddress(address);
+async function loadPhoto(address, candidates = []) {
+  const choices = candidates.length ? candidates : [{field:'stored',address}];
+  let index = 0;
+  let url = imageAddress(choices[index].address);
   const signal = AbortSignal.timeout(15000);
   const limit = 10 * 1024 * 1024;
   const backoff = [800, 1600, 3200];
@@ -80,6 +93,11 @@ async function loadPhoto(address) {
   while (redirects <= 3) {
     const res = await requestPhoto(url, signal);
     const status = res.statusCode;
+    const media = String(res.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    const kind = media.startsWith('image/') ? 'image' :
+      ['application/json','text/html','text/plain','application/octet-stream'].includes(media) ? media : 'other';
+    console.info('Miu image: v6.3',choices[index].field, 'source', index+1, 'of', choices.length,
+      'hop', redirects, 'status', status, 'type', kind, 'query', Boolean(url.search));
     if (res.headers['x-amzn-waf-action'] === 'challenge' || res.headers['cf-mitigated'] === 'challenge') {
       res.destroy();
       throw new Error('challenge');
@@ -90,6 +108,19 @@ async function loadPhoto(address) {
       if (next && [301,302,303,307,308].includes(status)) {
         redirects++;
         url = imageAddress(next, url);
+        continue;
+      }
+      if (status === 404 && attempt < backoff.length && !res.headers['retry-after']) {
+        // Start from the original source, never a stale redirect target.
+        // Try another image field first if the webhook supplied one.
+        const nextIndex = (index + 1) % choices.length;
+        const delay = nextIndex > index ? 0 : backoff[attempt];
+        attempt++;
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+        signal.throwIfAborted();
+        index = nextIndex;
+        url = imageAddress(choices[index].address);
+        redirects = 0;
         continue;
       }
       throw new Error('HTTP_' + status);
@@ -137,7 +168,7 @@ async function loadPhoto(address) {
       continue;
     }
     if (status === 202 || attempt) console.info('Miu image: received', status, mimeType, length, 'bytes');
-    return {mimeType, base64: bytes.toString('base64')};
+    return {mimeType, base64: bytes.toString('base64'), sourceIndex:index};
   }
   throw new Error('redirect');
 }
@@ -152,13 +183,14 @@ export function extractIncomingMessage(body) {
   }
 
   const text = msg.text ? String(msg.text).trim() : '';
-  const direct = photoUrl(msg);
+  const direct = photoSources(msg);
   const ref = msg.reply_to_message || msg.quote || msg.quoted_message || msg.reply_to;
   const quoted = ref?.message || ref;
   const sameChat = !quoted?.chat?.id || String(quoted.chat.id) === String(msg.chat.id);
   const event = body.event_name || body.result?.event_name || body.event || '';
-  const directPhoto = Boolean(direct || msg.photo || msg.photo_url || event === 'message.image.received');
-  const imageUrl = directPhoto ? direct : sameChat ? photoUrl(quoted) : '';
+  const directPhoto = Boolean(direct.length || msg.photo || msg.photo_url || event === 'message.image.received');
+  const sources = directPhoto ? direct : sameChat ? photoSources(quoted) : [];
+  const imageUrl = sources[0]?.address || '';
   const refId = msg.reply_to_message_id ?? quoted?.message_id ?? msg.quote?.msg_id;
   const quotedId = !directPhoto && sameChat && ['string','number'].includes(typeof refId)
     ? String(refId) : '';
@@ -186,7 +218,7 @@ export function extractIncomingMessage(body) {
       ? String(msg.from.display_name).trim()
       : 'Không rõ tên',
     text: combinedText,
-    imageUrl, quotedId, expectsPhoto, directPhoto,
+    imageUrl, quotedId, expectsPhoto, directPhoto, photoSources: sources,
     audioUrl
   };
 }
@@ -245,14 +277,17 @@ async function processIncomingMessage(incoming) {
   let image, failure;
   if (address) {
     try {
-      image = await loadPhoto(address);
+      const loaded = await loadPhoto(address, incoming.photoSources);
+      address = incoming.photoSources[loaded.sourceIndex]?.address || address;
+      image = {mimeType:loaded.mimeType, base64:loaded.base64};
       console.info('Miu image:', incoming.directPhoto ? 'direct' : 'quoted', image.mimeType);
     } catch (err) {
       const code = /^(challenge|address|dns|restricted|size|format|redirect|HTTP_\d{3})$/.test(err.message)
         ? err.message : /^(ABORT_ERR|ECONNRESET|ETIMEDOUT|ERR_TLS_CERT_ALTNAME_INVALID|ERR_INVALID_URL)$/.test(err.code)
           ? err.code : 'download';
       console.warn('Miu image:', code);
-      failure = code === 'HTTP_202' ? 'Máy chủ ảnh chưa trả về ảnh đọc được. Anh chị thử gửi lại sau một chút nhé.' :
+      failure = code === 'HTTP_404' ? 'Máy chủ báo không tìm thấy ảnh. Anh chị thử chụp ảnh màn hình mới và gửi trực tiếp kèm câu hỏi nhé.' :
+        code === 'HTTP_202' ? 'Máy chủ ảnh chưa trả về ảnh đọc được. Anh chị thử gửi lại sau một chút nhé.' :
         code === 'challenge' ? 'Máy chủ ảnh yêu cầu xác minh nên em chưa tải được ảnh này ạ.' :
         code === 'size' ? 'Ảnh vượt quá 10 MB. Anh chị gửi ảnh nhỏ hơn giúp em nhé.' :
         'Miu không tải được ảnh này. Anh chị gửi lại ảnh trực tiếp dạng JPG hoặc PNG kèm câu hỏi nhé.';
@@ -290,7 +325,7 @@ async function processIncomingMessage(incoming) {
       senderName: incoming.senderName,
       role: 'user',
       text: loggedUserText,
-      imageUrl: incoming.directPhoto && image ? imageAddress(incoming.imageUrl).href : '',
+      imageUrl: incoming.directPhoto && image ? imageAddress(address).href : '',
       audioUrl: incoming.audioUrl,
       zaloMessageId: incoming.messageId
     });
